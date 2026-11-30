@@ -1,6 +1,8 @@
-
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMatch, useNavigate, useParams } from 'react-router-dom';
+import {
+  collection, doc, getDocs, onSnapshot, query, updateDoc, where,
+} from 'firebase/firestore';
 
 import Toolbar from '../components/panels/Toolbar';
 import DetailPanel from '../components/panels/DetailPanel';
@@ -12,12 +14,19 @@ import { usePlotFilters } from '../hooks/usePlotFilters';
 import { useAuth } from '../context/Authcontext';
 import { SHARE_ROOT } from '../lib/share';
 import { ACCENT, BODY, CANVAS, HAIR, MONO, MUTED, SANS } from '../theme/tokens';
+import { db } from '../firebase/config';
 
-/* Same two anchors PlanMap and DetailPanel already use (NARROW_PX /
-   TABLET_PX in PlanMap, SHEET_BP in DetailPanel) — kept in sync by hand
-   here since this file doesn't import them. If those ever move, this
-   has to move with them or the panel and the frame it's placed against
-   drift apart again. */
+/* >>> CHECK THIS PATH: the file that exports SANCTIONED_IDS,
+   NOT_SANCTIONED_IDS and PLOT_SOURCE (your "Site settings" file).
+   Copy the same import line that useMapLayout.js uses. */
+import { SANCTIONED_IDS, NOT_SANCTIONED_IDS, PLOT_SOURCE } from '../config/site';
+
+/* Plots live in maps/<id>/<PLOT_SOURCE.name>  (currently "plots") */
+const PLOTS_SUB = PLOT_SOURCE.name;
+
+const normName = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+const normPhone = (s) => String(s || '').replace(/\D/g, '').slice(-10);
+
 const PHONE_BP = 600;
 const TABLET_BP = 1024;
 
@@ -33,48 +42,49 @@ function Curtain({ tone = MUTED, children }) {
   );
 }
 
-/**
- * `share` is the whole difference between the salesman's map and the one
- * a customer opens from WhatsApp. Rather than a second page that would
- * fall behind this one, the same component runs with three things turned
- * off: quoting, status editing, and the way back into the app. Anything
- * added to the map itself is therefore in both views by default, which
- * is the right default — the customer is meant to see the plan.
- */
+/* Firestore ref for a plot: by known doc id when the layout carries one,
+   otherwise by looking the plot up through its plotNo. */
+async function resolvePlotRef(mapId, plot) {
+  const col = collection(db, 'maps', mapId, PLOTS_SUB);
+  const knownId = plot.docId || plot.id || (plot.doc && plot.doc.id);
+  if (knownId) return doc(col, String(knownId));
+
+  const plotNo = (plot.doc && plot.doc.plotNo) || plot.name;
+  const snap = await getDocs(query(col, where('plotNo', '==', plotNo)));
+  if (snap.empty) throw new Error(`No plot document found for plotNo "${plotNo}"`);
+  return snap.docs[0].ref;
+}
+
 export default function PlanPage({ share = false }) {
   const { mapId } = useParams();
   const { user } = useAuth();
   const navigate = useNavigate();
 
+  /* The Nth sanctioned map is paired with the Nth not-sanctioned map.
+     Owners are picked from that paired map. No pair = no owner box. */
+  const pairIdx = SANCTIONED_IDS.indexOf(mapId);
+  const customerMapId = !share && pairIdx >= 0 ? (NOT_SANCTIONED_IDS[pairIdx] || '') : '';
+
   const mapRef = useRef(null);
   const flightRef = useRef(0);
   const prevSelRef = useRef(null);
-  /* Every path in this file hangs off one root, so the public and
-     private URLs cannot disagree about where a plot lives. */
-  const root = share ? SHARE_ROOT : '/maps';
 
-  /* Plot numbers can carry slashes and spaces ("C-14/A"), so they are
-     encoded going into the path and decoded coming out. */
+  const root = share ? SHARE_ROOT : '/maps';
   const base = `${root}/${encodeURIComponent(mapId)}`;
   const plotPath = useCallback(
     (name) => `${base}/plot/${encodeURIComponent(name)}`,
     [base],
   );
 
-  /* The URL is the selection. useMatch rather than a <Route> per state,
-     so this component — and the Google map inside it — never unmounts. */
   const plotMatch = useMatch(`${root}/:mapId/plot/:plotName/*`);
   const rawQuoteMatch = useMatch(`${root}/:mapId/plot/:plotName/quote`);
   const selected = plotMatch ? decodeURIComponent(plotMatch.params.plotName) : null;
-
-  /* Belt and braces: the quote button is already gone in share mode, but
-     a hand-typed /quote must not open the modal either. */
   const quoteMatch = share ? null : rawQuoteMatch;
 
   const [showNumbers, setShowNumbers] = useState(true);
   const [showStatus, setShowStatus] = useState(false);
 
-  const { layout, status, setStatus, source, error, loading, count } = useMapLayout(mapId);
+  const { layout, status, setStatus, error, loading } = useMapLayout(mapId);
   const filters = usePlotFilters(layout, status);
 
   const fitWholePlan = useCallback(() => {
@@ -85,11 +95,6 @@ export default function PlanPage({ share = false }) {
     map.fitBounds(b, 48);
   }, [layout]);
 
-  /** frame a plot into the part of the map the panel does not cover.
-      Three tiers, not one: a tablet has neither a phone's full-width
-      sheet nor a laptop's spare width for a 380px-wide gap on the
-      right, and framing it as either leaves the plot too small or too
-      close to the panel. */
   const zoomTo = useCallback((plot) => {
     const map = mapRef.current;
     if (!map || !window.google || !layout) return;
@@ -101,16 +106,10 @@ export default function PlanPage({ share = false }) {
 
     let padding;
     if (w <= PHONE_BP) {
-      /* phone: DetailPanel is a bottom sheet up to 60vh tall, 8px off
-         the edge — see DetailPanel's SHEET_BP block */
       padding = { top: 90, bottom: Math.round(h * 0.62), left: 56, right: 56 };
     } else if (w <= TABLET_BP) {
-      /* tablet: DetailPanel is still a bottom sheet here (centred,
-         capped at 760px wide) rather than the desktop rail, so the
-         reserved band is still along the BOTTOM, not the right */
       padding = { top: 90, bottom: Math.round(h * 0.42), left: 72, right: 72 };
     } else {
-      /* desktop: DetailPanel is a 320px rail inset 14px from the right */
       padding = { top: 130, bottom: 130, left: 110, right: 380 };
     }
     map.fitBounds(b, padding);
@@ -119,19 +118,12 @@ export default function PlanPage({ share = false }) {
   const selPlot = selected && layout ? layout.byName.get(selected) : null;
   const selLL = selPlot ? layout.toLL(selPlot.c[0], selPlot.c[1]) : null;
 
-  /* A link to a plot that isn't in this layout falls back to the whole
-     plan rather than a dead panel. Replace, not push, so Back doesn't
-     bounce into the bad URL again. */
   useEffect(() => {
     if (selected && layout && !layout.byName.has(selected)) {
       navigate(base, { replace: true });
     }
   }, [selected, layout, navigate, base]);
 
-  /* Framing follows the URL, so it happens the same way whether the plot
-     was tapped, deep-linked, or reached with the Back button. Swapping
-     between plots costs a sink animation first, so the camera waits for
-     it; arriving from nothing has nothing to wait for. */
   useEffect(() => {
     const prev = prevSelRef.current;
     prevSelRef.current = selected;
@@ -145,11 +137,6 @@ export default function PlanPage({ share = false }) {
     return () => clearTimeout(flightRef.current);
   }, [selected, selPlot, zoomTo]);
 
-  /* zoomTo reads window.innerWidth/innerHeight once, when it runs — but
-     rotating a phone, resizing a browser window, or a foldable's hinge
-     event doesn't re-select anything, so without this the padding tier
-     stays stuck on whatever it was framed for at pick time and the plot
-     ends up hidden under the panel, or oddly small, after a rotation. */
   useEffect(() => {
     if (!selPlot) return undefined;
     let timer = 0;
@@ -171,9 +158,184 @@ export default function PlanPage({ share = false }) {
 
   const onSelect = useCallback((name) => {
     if (!name) { navigate(base); return; }
-    // tapping the raised plot again puts it back down
     navigate(name === selected ? base : plotPath(name));
   }, [navigate, selected, base, plotPath]);
+
+  /* ───────────────────────────── OWNER ───────────────────────────── */
+  const [customers, setCustomers] = useState([]);
+  const [patches, setPatches] = useState({});
+
+  /* owner box only on maps that have a not-sanctioned pair */
+  const ownerEnabled = !share && !!customerMapId;
+
+  /* DEBUG (remove later): shows why the owner box is on or off */
+  useEffect(() => {
+    console.log('[owner] pairing', {
+      mapId, share, pairIdx, customerMapId, SANCTIONED_IDS, NOT_SANCTIONED_IDS,
+      plotsCollection: `maps/${mapId}/${PLOTS_SUB}`,
+    });
+  }, [mapId, share, pairIdx, customerMapId]);
+
+  /* owner pick-list: people from the paired not-sanctioned map */
+  useEffect(() => {
+    if (!customerMapId) { setCustomers([]); return undefined; }
+    let alive = true;
+    (async () => {
+      try {
+        const snap = await getDocs(collection(db, 'maps', customerMapId, PLOTS_SUB));
+        if (!alive) return;
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .filter((d) => d.type === 'plot' && d.ownerName && String(d.ownerName).trim())
+          .map((d) => ({
+            id: d.id,
+            name: String(d.ownerName).trim(),
+            phone: d.contactPhone || d.phone || '',
+            email: d.email || d.contactEmail || '',
+            address: d.address || '',
+            oldPlot: d.plotNo || d.srNo || '',
+          }));
+        console.log('[owner] customers loaded', list.length, 'from', `maps/${customerMapId}/${PLOTS_SUB}`);
+        setCustomers(list);
+      } catch (e) {
+        console.error('[owner] list load failed', e);
+      }
+    })();
+    return () => { alive = false; };
+  }, [customerMapId]);
+
+  /* Live view of who is already allocated in THIS (sanctioned) map:
+     { [plotDocId]: { customerId, plotNo } }. Live, so an allocation made
+     by another staff member disappears from the picker without a reload. */
+  const [allocated, setAllocated] = useState({});
+  useEffect(() => {
+    if (!ownerEnabled) { setAllocated({}); return undefined; }
+    const unsub = onSnapshot(
+      collection(db, 'maps', mapId, PLOTS_SUB),
+      (snap) => {
+        const next = {};
+        snap.docs.forEach((d) => {
+          const data = d.data();
+          if (data.ownerName && String(data.ownerName).trim()) {
+            next[d.id] = {
+              customerId: data.ownerCustomerId ? String(data.ownerCustomerId) : '',
+              name: data.ownerName ? normName(data.ownerName) : '',
+              oldPlot: data.ownerOldPlot ? String(data.ownerOldPlot) : '',
+              phone: normPhone(data.contactPhone),
+              plotNo: data.plotNo != null ? String(data.plotNo) : '',
+            };
+          }
+        });
+        setAllocated(next);
+      },
+      (e) => console.error('[owner] allocation listener failed', e),
+    );
+    return unsub;
+  }, [ownerEnabled, mapId]);
+
+  /* the plot as the panel should see it: stored doc + this session's edits */
+  const plotView = useMemo(() => {
+    if (!selPlot) return null;
+    const p = patches[selPlot.name];
+    if (!p) return selPlot;
+    return { ...selPlot, doc: { ...(selPlot.doc || {}), ...p } };
+  }, [selPlot, patches]);
+
+  /* the owner record attached to the selected plot, rebuilt from the
+     fields stored on the plot doc, so it survives a reload */
+  const customer = useMemo(() => {
+    if (share || !plotView) return null;
+    const d = plotView.doc || {};
+    if (!d.ownerName || !String(d.ownerName).trim()) return null;
+    return {
+      id: d.ownerCustomerId || '',
+      name: String(d.ownerName).trim(),
+      phone: d.contactPhone || '',
+      email: d.contactEmail || '',
+      address: '',
+      oldPlot: d.ownerOldPlot || '',
+    };
+  }, [share, plotView]);
+
+  /* Owners already allocated to OTHER plots. The selected plot is left
+     out, so its own owner can still be changed or re-picked. */
+  const takenOwnerIds = useMemo(() => {
+    const s = new Set();
+    if (!ownerEnabled) return s;
+    const selKnownId = selPlot
+      ? String(selPlot.docId || selPlot.id || (selPlot.doc && selPlot.doc.id) || '')
+      : '';
+    const selPlotNo = selPlot
+      ? String((selPlot.doc && selPlot.doc.plotNo) || selPlot.name)
+      : '';
+    Object.entries(allocated).forEach(([docId, a]) => {
+      const isSelected = selPlot && (
+        (selKnownId && docId === selKnownId) || (a.plotNo && a.plotNo === selPlotNo)
+      );
+      if (!isSelected) {
+        /* an owner is identified by id, and also by the old plot they came
+           from, which covers plots allocated before ids were stored */
+        if (a.customerId) s.add(a.customerId);
+        if (a.oldPlot) s.add(`old:${a.oldPlot}`);
+        if (a.name) s.add(`name:${a.name}`);
+        if (a.phone && a.phone.length === 10) s.add(`phone:${a.phone}`);
+      }
+    });
+    return s;
+  }, [ownerEnabled, allocated, selPlot]);
+
+  /* Attach / detach the owner. Only three fields on the plot's own
+     document (maps/<id>/<plots>/<plot>) are written: ownerName,
+     contactPhone (mobile) and contactEmail. No other collection.
+     Remove writes empty values back. Must rethrow so the panel can show
+     the message. */
+  const handleAssignCustomer = useCallback(async (c) => {
+    if (!selPlot) return;
+    const plotName = selPlot.name;
+
+    /* same owner can't be allocated to a second plot, whether picked from
+       the list or typed in here (matched by id, old plot, name or mobile) */
+    if (c && (
+      (c.id && takenOwnerIds.has(String(c.id)))
+      || (c.oldPlot && takenOwnerIds.has(`old:${c.oldPlot}`))
+      || (c.name && takenOwnerIds.has(`name:${normName(c.name)}`))
+      || (normPhone(c.phone).length === 10 && takenOwnerIds.has(`phone:${normPhone(c.phone)}`))
+    )) {
+      throw new Error(`${c.name} is already allocated to another plot.`);
+    }
+
+    const fields = {
+      ownerName: c ? String(c.name || '').trim() : '',
+      contactPhone: c ? String(c.phone || '').trim() : '',
+      contactEmail: c ? String(c.email || '').trim() : '',
+    };
+
+    try {
+      const plotRef = await resolvePlotRef(mapId, selPlot);
+
+      /* last check against Firestore itself, in case another person
+         saved this owner a moment ago */
+      if (c && fields.ownerName) {
+        const dup = await getDocs(query(
+          collection(db, 'maps', mapId, PLOTS_SUB),
+          where('ownerName', '==', fields.ownerName),
+        ));
+        const other = dup.docs.find((d) => d.id !== plotRef.id);
+        if (other) {
+          throw new Error(
+            `${c.name} is already allocated to plot ${other.data().plotNo || other.id}.`,
+          );
+        }
+      }
+
+      await updateDoc(plotRef, fields);
+    } catch (e) {
+      console.error('[owner] save failed', e);
+      throw e;
+    }
+
+    setPatches((prev) => ({ ...prev, [plotName]: { ...prev[plotName], ...fields } }));
+  }, [selPlot, mapId, takenOwnerIds]);
 
   return (
     <div style={{
@@ -191,9 +353,6 @@ export default function PlanPage({ share = false }) {
         .toolbar-count { font-family: ${MONO}; font-size: 12px; color: ${MUTED}; }
         .gm-style img { max-width: none; }
 
-        /* tablet: tighten before the phone-only collapse kicks in, so
-           there isn't a wide dead zone between "roomy desktop toolbar"
-           and "horizontally-scrolling phone toolbar" */
         @media (max-width: ${TABLET_BP}px) {
           .toolbar { gap: 7px; padding: 8px 12px; }
         }
@@ -220,9 +379,6 @@ export default function PlanPage({ share = false }) {
         showStatus={showStatus}
         setShowStatus={setShowStatus}
         onFitPlan={() => { navigate(base); fitWholePlan(); }}
-        /* null, not a no-op: a customer opening this from WhatsApp has
-           no dashboard to go back to, and a dead button is worse than
-           no button. Toolbar renders Back only when this is given. */
         onBack={share ? null : () => navigate('/')}
       />
 
@@ -243,15 +399,17 @@ export default function PlanPage({ share = false }) {
         )}
 
         <DetailPanel
-          plot={selPlot}
+          plot={plotView}
           status={status}
-          /* Shared link is read-only: the plan, the plot sizes and the
-             sold/available colours are the point, editing them is not. */
           setStatus={share ? null : setStatus}
           latLng={selLL}
           onClose={() => navigate(base)}
           onQuote={share ? null : () => navigate(`${plotPath(selected)}/quote`)}
-          onOwnerName={(name) => savePlotDoc(selectedPlot.name, { ownerName: name })}
+          customer={ownerEnabled ? customer : null}
+          customers={ownerEnabled ? customers : null}
+          takenOwnerIds={ownerEnabled ? takenOwnerIds : null}
+          onAssignCustomer={ownerEnabled ? handleAssignCustomer : null}
+          onOwnerName={null}
         />
 
         {layout && error && (
