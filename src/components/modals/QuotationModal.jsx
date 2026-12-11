@@ -1,4 +1,3 @@
-
 import React, {
   useEffect, useId, useMemo, useRef, useState,
 } from 'react';
@@ -50,6 +49,11 @@ const toDateValue = (v) => {
 const fmtDate = (d) => (d ? d.toLocaleDateString('en-IN', {
   day: '2-digit', month: 'short', year: 'numeric',
 }) : '—');
+
+/* Area exactly as measured — not rounded to a whole number. */
+const fmtArea = (v) => Number(v).toLocaleString('en-IN', {
+  maximumFractionDigits: 2,
+});
 
 // ── Field building blocks (kept OUTSIDE the modal so focus survives typing)
 
@@ -181,7 +185,8 @@ function DateField({
 export default function QuotationModal({
   plot, user, existing, map, projectName = '', onClose, onSaved,
 }) {
-  const areaSqft = plot ? Math.round(plot.area * SQFT) : 0;
+  /* exact area — no Math.round */
+  const areaSqft = plot ? (Number(plot.area) || 0) * SQFT : 0;
   const project = (projectName || map?.name || '').trim();
 
   const [f, setF] = useState(() => (existing
@@ -335,7 +340,7 @@ export default function QuotationModal({
         <Eyebrow>Quotation</Eyebrow>
         <div className="qm-title">
           PLOT {f.plotNumber || '—'}
-          {f.plotSize ? ` · ${Number(f.plotSize).toLocaleString('en-IN')} SQ FT` : ''}
+          {f.plotSize ? ` · ${fmtArea(f.plotSize)} SQ FT` : ''}
         </div>
 
         <div className="qm-total">

@@ -38,6 +38,13 @@ const BLANK_OWNER = {
   id: '', name: '', phone: '', email: '', address: '', oldPlot: '',
 };
 
+/* Area exactly as measured — not rounded to a whole number.
+   Shown with 2 decimals, e.g. 1,234.57 */
+const fmtArea = (v) => (Number.isFinite(v) ? v : 0).toLocaleString('en-IN', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
 export default function DetailPanel({
   plot, status, setStatus, onClose, onQuote, latLng, onReserve,
   customer = null, customers = null, onAssignCustomer = null,
@@ -154,12 +161,13 @@ export default function DetailPanel({
   const stMeta = STATUS[st];
 
   const doc = plot.doc || {};
-  const sqm = Math.round(plot.area);
-  const sqft = Math.round(plot.area * SQFT);
+  /* exact values — no Math.round */
+  const sqm = Number(plot.area) || 0;
+  const sqft = sqm * SQFT;
 
   const figures = [
-    { label: 'Area', value: sqft.toLocaleString('en-IN'), unit: 'sq ft' },
-    { label: 'Area', value: sqm.toLocaleString('en-IN'), unit: 'm²' },
+    { label: 'Area', value: fmtArea(sqft), unit: 'sq ft' },
+    { label: 'Area', value: fmtArea(sqm), unit: 'm²' },
     { label: 'Frontage', value: sides[sides.length - 1].toFixed(2), unit: 'm' },
     { label: 'Perimeter', value: plot.sides.reduce((s, v) => s + v, 0).toFixed(2), unit: 'm' },
   ];
@@ -601,7 +609,7 @@ export default function DetailPanel({
 
           <span className="pp-sep" />
           <span className="pp-mini">
-            {sqft.toLocaleString('en-IN')}
+            {fmtArea(sqft)}
             <em> sq ft</em>
           </span>
 
