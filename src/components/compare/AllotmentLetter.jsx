@@ -5,6 +5,24 @@ import { autoPair, buildRows, num, plotsOf } from '../../lib/allotment';
 import { norm } from '../../lib/customerPlots';
 import { ACCENT, CANVAS, HAIR, MONO, MUTED } from '../../theme/tokens';
 import logo from '../../assets/logo.jpg';
+import {
+  doc, getDoc, serverTimestamp, setDoc,
+} from 'firebase/firestore';
+import { db } from '../../firebase/config';
+
+/* Saved letters live in their own top-level collection (not inside maps):
+   allotmentLetters/<oldMap>__<newMap>__<customer>   one doc per customer. */
+const LETTERS = 'allotmentLetters';
+
+/* Firestore rejects undefined; this drops it (and turns NaN into null). */
+const clean = (o) => JSON.parse(JSON.stringify(o));
+
+const keyOf = (side, given, fallback) => String(
+  given
+  || side.mapId
+  || (side.layout && side.layout.meta && (side.layout.meta.id || side.layout.meta.title))
+  || fallback,
+);
 
 /* ── LETTERHEAD ──────────────────────────────────────────────────────
    Copied from the printed Registry Statement. Each can be overridden in
@@ -105,12 +123,42 @@ const signed = (v, text, color) => {
  */
 export default function AllotmentLetter({
   customers, initialCustomer, autoPrint, oldSide, newSide, onClose,
+  oldMapId, newMapId,   // optional: ids of the two maps, used in the saved doc's id
 }) {
   const [customer, setCustomer] = useState(initialCustomer || customers[0] || '');
   const [pairs, setPairs] = useState([]);
   const [edits, setEdits] = useState({});
   const [address, setAddress] = useState('');
   const [phone, setPhone] = useState('');
+  const [saved, setSaved] = useState(null);     // the letter already stored, if any
+  const [saveMsg, setSaveMsg] = useState('');
+
+  const mapKeys = useMemo(() => ({
+    old: keyOf(oldSide, oldMapId, 'old'),
+    new: keyOf(newSide, newMapId, 'new'),
+  }), [oldSide, newSide, oldMapId, newMapId]);
+
+  const docId = useMemo(
+    () => [mapKeys.old, mapKeys.new, norm(customer) || 'customer']
+      .join('__').replace(/[\/\s]+/g, '_').slice(0, 1400),
+    [mapKeys, customer],
+  );
+
+  /* load the saved letter for this customer, if there is one */
+  useEffect(() => {
+    let alive = true;
+    setSaved(null);
+    setSaveMsg('');
+    (async () => {
+      try {
+        const snap = await getDoc(doc(db, LETTERS, docId));
+        if (alive && snap.exists()) setSaved({ id: docId, ...snap.data() });
+      } catch (e) {
+        console.error('[allotment] load failed', e);
+      }
+    })();
+    return () => { alive = false; };
+  }, [docId]);
 
   /* the search can change under an open letter */
   useEffect(() => {
@@ -127,15 +175,36 @@ export default function AllotmentLetter({
   );
 
   useEffect(() => {
-    setPairs(autoPair(oldNames, newNames));
-    setEdits({});
-  }, [oldNames, newNames]);
+    if (saved && saved.id === docId && Array.isArray(saved.pairs)) {
+      setPairs(saved.pairs.map((p) => ({ o: p.o || '', n: p.n || '' })));
+      const e = {};
+      (saved.edits || []).forEach((x, i) => {
+        const keep = {};
+        Object.entries(x || {}).forEach(([k, v]) => {
+          if (v !== '' && v != null) keep[k] = v;
+        });
+        if (Object.keys(keep).length) e[i] = keep;
+      });
+      setEdits(e);
+    } else {
+      setPairs(autoPair(oldNames, newNames));
+      setEdits({});
+    }
+  }, [oldNames, newNames, saved, docId]);
 
   const found = useMemo(
     () => detailsFor(oldSide, newSide, customer, autoPair(oldNames, newNames)),
     [oldSide, newSide, customer, oldNames, newNames],
   );
-  useEffect(() => { setAddress(found.address); setPhone(found.phone); }, [found]);
+  useEffect(() => {
+    if (saved && saved.id === docId) {
+      setAddress(saved.address || found.address);
+      setPhone(saved.phone || found.phone);
+    } else {
+      setAddress(found.address);
+      setPhone(found.phone);
+    }
+  }, [found, saved, docId]);
 
   /* "Download PDF": open the statements, then hand them to the print
      dialog, where Save as PDF is the destination. */
@@ -168,6 +237,52 @@ export default function AllotmentLetter({
   const date = new Date().toLocaleDateString('en-GB', {
     day: '2-digit', month: '2-digit', year: 'numeric',
   });
+
+  /* store everything the letter shows, plus the inputs needed to reopen it */
+  const save = async () => {
+    setSaveMsg('Saving…');
+    try {
+      const payload = clean({
+        customer,
+        customerKey: norm(customer),
+        address: address.trim(),
+        phone: phone.trim(),
+        oldMapId: mapKeys.old,
+        newMapId: mapKeys.new,
+        letterDate: date,
+        pairs: pairs.map((p) => ({ o: p.o || '', n: p.n || '' })),
+        edits: pairs.map((_, i) => ({
+          o: '', n: '', paid: '', final: '', stamp: '', note: '', ...(edits[i] || {}),
+        })),
+        statements: rows.map((r, i) => {
+          const e = edits[i] || {};
+          return {
+            oldPlot: r.oName,
+            newPlot: r.nName,
+            oldArea: r.oSqft,
+            oldRate: r.oRate,
+            oldTotal: r.oTotal,
+            newArea: r.nSqft,
+            newRate: r.nRate,
+            newTotal: r.nTotal,
+            areaChange: r.dArea,
+            amountChange: r.dTotal,
+            received: num(e.paid),
+            finalPayable: finalFor(r, i),
+            stampDuty: num(e.stamp),
+            note: e.note || '',
+            rateAssumed: r.nSrc === 'assumed',
+          };
+        }),
+      });
+      await setDoc(doc(db, LETTERS, docId), { ...payload, updatedAt: serverTimestamp() });
+      setSaved({ id: docId, ...payload });
+      setSaveMsg(`Saved ${new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}`);
+    } catch (e) {
+      console.error('[allotment] save failed', e);
+      setSaveMsg(`Could not save: ${(e && e.message) || 'try again'}`);
+    }
+  };
 
   const sel = {
     font: `400 12px/1 ${MONO}`, color: '#E7E1D5', background: CANVAS,
@@ -267,12 +382,23 @@ export default function AllotmentLetter({
           </select>
           <button
             type="button"
+            style={{ ...btn, opacity: customer && rows.length ? 1 : 0.5 }}
+            disabled={!customer || !rows.length}
+            onClick={save}
+          >
+            Save letter
+          </button>
+          <button
+            type="button"
             style={{ ...btn, background: ACCENT, color: CANVAS, borderColor: ACCENT }}
-            onClick={() => window.print()}
+            onClick={() => { if (customer && rows.length) save(); window.print(); }}
           >
             Print / Save PDF
           </button>
           <button type="button" style={btn} onClick={onClose}>Close</button>
+          {saveMsg && (
+            <span style={{ font: `400 11px/1.3 ${MONO}`, color: MUTED }}>{saveMsg}</span>
+          )}
         </div>
 
         <div style={grid}>
