@@ -208,6 +208,52 @@ const MAP_MAX_Z = 24;
    the area around the layout. 3 is a whole country in view. */
 const MAP_MIN_Z = 3;
 
+/* ── CLOSE-UP PAST THE IMAGERY ─────────────────────────────────────
+   Google stops zooming where its satellite photo for that spot ends —
+   often 19-21 out in the fields — and no option moves that limit. That
+   was the "zoom stops here" on a raised plot.
+
+   So with a plot raised, zoom carries on PAST Google's limit as a
+   smooth magnification of the whole view: the map stays at the deepest
+   level Google allows and the frame is scaled up on top of it. The plot
+   lines, its number and the dimension figures are drawn as vectors, so
+   they stay sharp at any size — only the photo underneath goes soft,
+   which it already does past ~21.
+
+   VIRTUAL_MAX_Z is how far that goes: 26 is close enough that a single
+   edge of a small plot fills a phone screen. */
+const VIRTUAL_MAX_Z = 26;
+
+/* ── ZOOM ON A RAISED PLOT ─────────────────────────────────────────
+   SHARP, NO FLICKER, SMOOTH — three rules:
+
+   1. Google zooms its own camera every frame, as deep as its imagery
+      goes. Its vector renderer is built for exactly that (it is what
+      its own pinch does), so the photo is always drawn at the zoom you
+      see — never a stretched bitmap, never swapped out afterwards.
+      Nothing is "handed over" when the fingers lift, so there is no
+      moment for the map to flicker.
+   2. While a zoom is moving, the gesture flag is up (beginTurn): the
+      plan is frozen and rides the camera transform, so React does not
+      re-render the drawing 60 times a second. That was the stutter.
+   3. Only PAST Google's limit is the frame scaled, and continuously
+      from 1 — no jump where it starts. When the zoom settles, the GPU
+      layer is dropped so the browser re-draws plot lines, numbers and
+      dimensions crisp at their final size.
+
+   LENS_MAX is how far in, measured from the frame the plot was opened
+   at: 10 = 1000%. LENS_SETTLE_MS is how long after the last change the
+   zoom counts as settled. */
+const LENS_MAX = 10;
+const LENS_SETTLE_MS = 220;
+
+/* Wheel and trackpad: each notch moves the TARGET, and the view glides
+   to it — never a jump. WHEEL_PER_PX is zoom levels per pixel of wheel
+   delta (one mouse notch ≈ 100 px ≈ a third of a level); WHEEL_EASE is
+   how much of the remaining distance each frame covers. */
+const WHEEL_PER_PX = 0.0035;
+const WHEEL_EASE = 0.28;
+
 /* The vertical budget is squashed by cos(tilt). Floored so a camera
    tilted right over cannot drive the fit to nothing. */
 const MIN_CT = 0.35;
@@ -607,6 +653,12 @@ export default function PlanMap({
      so a resize can put the camera back where it was: fitPlan levels
      the camera, and a phone's address bar sliding away is a resize. */
   const introDoneRef = useRef(false);
+
+  /* True once someone has zoomed or panned the OVERVIEW themselves.
+     From then on nothing re-fits it behind their back — on a phone the
+     address bar sliding away is a "resize", and re-fitting on it threw
+     every zoom in or out straight back to the starting frame. */
+  const userViewRef = useRef(false);
   const introTiltRef = useRef(0);
 
   const [pad, setPad] = useState({ x: 0, y: 0 });
@@ -711,6 +763,57 @@ const canStatus = true;
     }),
     [rl, rr, rt, rb],
   );
+
+  /* ── the magnification past Google's limit (see VIRTUAL_MAX_Z) ──
+     zoomRef is the layer between the clipping viewport and the map; its
+     scale is the part of the zoom Google could not give. digiRef holds
+     that scale (1 = none). Refs, not state: it changes every frame of a
+     pinch and must not cost a render. */
+  const zoomRef = useRef(null);
+  const digiRef = useRef(1);
+  const frameZRef = useRef(null);   // Google zoom the plot was framed at = 100%
+  const lensZRef = useRef(null);    // the zoom the lens is showing right now
+  const commitRef = useRef(0);      // pending hand-over to Google
+  const pctRef = useRef(null);      // the "350%" readout
+  const insetRef = useRef(inset);
+  insetRef.current = inset;
+
+  /* the middle of what is VISIBLE, in viewport pixels — where pickFrame
+     puts the plot, and so where the magnification is anchored */
+  const lensOrigin = useCallback(() => {
+    const v = viewRef.current;
+    const i = insetRef.current;
+    const W = v ? v.clientWidth : 0;
+    const H = v ? v.clientHeight : 0;
+    return {
+      ox: (W + (i.left || 0) - (i.right || 0)) / 2,
+      oy: (H + (i.top || 0) - (i.bottom || 0)) / 2,
+    };
+  }, []);
+
+  const setDigital = useCallback((scale, live = false) => {
+    const k = Math.abs(scale - 1) > 0.001 ? scale : 1;
+    digiRef.current = k;
+    const el = zoomRef.current;
+    if (!el) return;
+    /* a GPU layer while moving; dropped when settled so the browser
+       re-draws the text and lines sharp at the final size instead of
+       stretching the bitmap it had */
+    el.style.willChange = live && k !== 1 ? 'transform' : 'auto';
+    /* The map host keeps a permanent GPU layer for the turning camera.
+       A GPU layer is NOT re-drawn when something above it scales, so
+       under a settled magnification it is released too — otherwise the
+       browser just stretches its old pixels, which is the blur. */
+    if (hostRef.current) {
+      hostRef.current.style.willChange = live || k === 1 ? 'transform' : 'auto';
+    }
+    if (k === 1) { el.style.transform = ''; return; }
+    /* grow about the middle of what is VISIBLE — where pickFrame puts
+       the plot — so the plot stays put under the zoom */
+    const { ox, oy } = lensOrigin();
+    el.style.transformOrigin = `${ox}px ${oy}px`;
+    el.style.transform = `scale(${k})`;
+  }, [lensOrigin]);
 
   /* Search and filter both narrow, so they intersect. Null from both
      means nothing is narrowed and PlanContent dims nothing. */
@@ -1092,6 +1195,9 @@ const canStatus = true;
   const flyTo = useCallback((name, msIn = FLY_MS, flat = false) => {
     const ms = reducedMotion() ? 1 : msIn;
     const m = mapRef.current;
+    clearTimeout(commitRef.current);
+    lensZRef.current = null;
+    setDigital(1);
     const f = pickFrame(name, undefined, flat);
     if (!m || !f) return;
 
@@ -1149,6 +1255,8 @@ const canStatus = true;
            couldn't re-render mid-glide. Let it settle at the zoom it
            actually landed on. */
         flyingRef.current = false;
+        frameZRef.current = m.getZoom();
+        if (pctRef.current) pctRef.current.textContent = '100%';
         if (overlayRef.current) overlayRef.current.draw();
 
         /* DIAGNOSTIC — remove once the zoom question is answered. */
@@ -1204,7 +1312,20 @@ const canStatus = true;
   const stopFly = useCallback(() => {
     cancelAnimationFrame(flyRef.current);
     flyingRef.current = false;
+    cancelAnimationFrame(wheelRafRef.current);
+    wheelRafRef.current = 0;
   }, []);
+
+  /* The zoom the view is showing: Google's, plus whatever the frame is
+     magnified past it. Every hand zoom starts from this, so a pinch or a
+     press past Google's limit carries on from where it really is. */
+  const viewZoom = useCallback(
+    () => (mapRef.current?.getZoom?.() || 18) + Math.log2(digiRef.current),
+    [mapRef],
+  );
+  useEffect(() => () => clearTimeout(commitRef.current), []);
+  const wheelRafRef = useRef(0);
+  const wheelTargetRef = useRef(null);
 
   /* ---------------------------------------------------------------
      Zooming ABOUT THE PLOT.
@@ -1219,18 +1340,60 @@ const canStatus = true;
      This is the ONLY thing that should change the zoom while a plot is
      raised: pinch, wheel and refit all come through here.
   --------------------------------------------------------------- */
-  const zoomAtPlot = useCallback((z) => {
+  /* the deepest the lens goes: LENS_MAX × the frame the plot opened at */
+  const lensMax = useCallback(() => {
+    const base = frameZRef.current ?? (mapRef.current?.getZoom?.() || 18);
+    return Math.min(base + Math.log2(LENS_MAX), VIRTUAL_MAX_Z + 4);
+  }, [mapRef]);
+
+  const showPct = useCallback((z) => {
+    const el = pctRef.current;
+    if (!el) return;
+    const base = frameZRef.current ?? z;
+    el.textContent = `${Math.round((2 ** (z - base)) * 100)}%`;
+  }, []);
+
+  /* The zoom has stopped moving: drop the GPU layer so everything is
+     re-drawn sharp at this size, and let the plan settle once. */
+  const settleZoom = useCallback(() => {
+    setDigital(digiRef.current, false);
+    endTurn();
+  }, [setDigital, endTurn]);
+
+  const zoomAtPlot = useCallback((zIn) => {
     const m = mapRef.current;
     if (!m) return;
-    const f = pickFrame(selRef.current, z);
-    if (!f) {
-      if (typeof m.moveCamera === 'function') m.moveCamera({ zoom: clamp(z, MAP_MIN_Z, MAP_MAX_Z) });
-      else m.setZoom(clamp(z, MAP_MIN_Z, MAP_MAX_Z));
-      return;
+    const raised = !!selRef.current;
+
+    const want = clamp(zIn, MAP_MIN_Z, raised ? lensMax() : MAP_MAX_Z);
+    const zMap = Math.min(want, MAP_MAX_Z);
+
+    /* moving: plan frozen on the camera transform, no React renders */
+    beginTurn();
+
+    /* Google's own camera, every frame — about the plot when one is up */
+    const f = raised ? pickFrame(selRef.current, zMap) : null;
+    if (f) {
+      if (typeof m.moveCamera === 'function') m.moveCamera({ zoom: f.z, center: f.aim });
+      else { m.setZoom(f.z); m.setCenter(f.aim); }
+    } else if (typeof m.moveCamera === 'function') {
+      m.moveCamera({ zoom: zMap });
+    } else {
+      m.setZoom(zMap);
     }
-    if (typeof m.moveCamera === 'function') m.moveCamera({ zoom: f.z, center: f.aim });
-    else { m.setZoom(f.z); m.setCenter(f.aim); }
-  }, [mapRef, pickFrame]);
+
+    /* past Google's imagery only: the remainder as a scale, rising
+       smoothly from 1 so there is no step where it begins */
+    const reached = m.getZoom() || zMap;
+    const extra = raised && want > reached + 0.005 ? 2 ** (want - reached) : 1;
+    setDigital(extra, true);
+
+    lensZRef.current = want;
+    if (raised) showPct(want);
+
+    clearTimeout(commitRef.current);
+    commitRef.current = setTimeout(settleZoom, LENS_SETTLE_MS);
+  }, [mapRef, pickFrame, setDigital, lensMax, showPct, beginTurn, settleZoom]);
 
   /* ---------------------------------------------------------------
      Re-fitting after a tilt.
@@ -1281,6 +1444,10 @@ const canStatus = true;
         flyRef.current = requestAnimationFrame(step);
       } else {
         flyingRef.current = false;
+        if (!manualZoomRef.current) {
+          frameZRef.current = m.getZoom();
+          if (pctRef.current) pctRef.current.textContent = '100%';
+        }
         if (overlayRef.current) overlayRef.current.draw();
       }
     };
@@ -1351,8 +1518,10 @@ const canStatus = true;
     /* with a plot up, a hand-picked zoom is kept through tilts; with
        none up, zoomAtPlot simply zooms about the map centre */
     if (selRef.current) manualZoomRef.current = true;
-    const z0 = m.getZoom() || 18;
-    const z1 = clamp(z0 + d, MAP_MIN_Z, MAP_MAX_Z);
+    else userViewRef.current = true;
+    nativeTouchRef.current = Date.now();
+    const z0 = viewZoom();
+    const z1 = clamp(z0 + d, MAP_MIN_Z, selRef.current ? lensMax() : MAP_MAX_Z);
     if (Math.abs(z1 - z0) < 0.01) return;
 
     const ms = reducedMotion() ? 1 : ZOOM_STEP_MS;
@@ -1369,16 +1538,7 @@ const canStatus = true;
       }
     };
     flyRef.current = requestAnimationFrame(step);
-  }, [mapRef, stopFly, zoomAtPlot, overlayRef]);
-
-  /* Back to the frame the pick was given, whatever the user has done to
-     it since. Hands the frame back to the code, so tilting starts
-     re-fitting again. */
-  const fitPick = useCallback(() => {
-    stopFly();
-    manualZoomRef.current = false;
-    refitPick(REFIT_MS, true);
-  }, [stopFly, refitPick]);
+  }, [mapRef, stopFly, zoomAtPlot, overlayRef, viewZoom, lensMax]);
 
   /* ---------------------------------------------------------------
      The pinch, listened for on the DOCUMENT.
@@ -1404,36 +1564,49 @@ const canStatus = true;
   useEffect(() => {
     if (!selected) return undefined;
 
-    const pts = new Map();
+    /* TOUCH EVENTS, not pointer events. Every mobile browser fires them,
+       `e.touches` is the browser's own list of fingers on the glass (no
+       ids of our own to go stale), and they keep coming even when the
+       browser has cancelled the pointer stream to scroll or zoom the
+       page itself — which is what silently ended a pinch before, while
+       the + / − buttons, which never depend on a gesture, kept working. */
     let start = null;
-
-   const onDown = (e) => {
-      if (e.pointerType !== 'touch' || !insideMe(e)) return;
-      pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (pts.size === 2) {
-        const [p, q] = [...pts.values()];
-        start = {
-          dist: Math.max(1, Math.hypot(q.x - p.x, q.y - p.y)),
-          zoom: mapRef.current?.getZoom?.() || 18,
-        };
-        stopFly();
-      }
+    const two = (t) => {
+      const p = t[0];
+      const q = t[1];
+      return {
+        dist: Math.max(1, Math.hypot(q.clientX - p.clientX, q.clientY - p.clientY)),
+        mx: (p.clientX + q.clientX) / 2,
+        my: (p.clientY + q.clientY) / 2,
+      };
+    };
+    const begin = (t) => {
+      const g = two(t);
+      /* only a pinch centred over the map; one on a panel is the panel's */
+      if (!insideMe({ clientX: g.mx, clientY: g.my })) { start = null; return; }
+      start = { dist: g.dist, zoom: viewZoom() };
+      stopFly();
     };
 
-    const onMove = (e) => {
-      if (!pts.has(e.pointerId)) return;
-      pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (pts.size < 2 || !start) return;
-      const [p, q] = [...pts.values()];
-      const dist = Math.max(1, Math.hypot(q.x - p.x, q.y - p.y));
+    const onTouchStart = (e) => {
+      if (e.touches.length >= 2) begin(e.touches);
+    };
+
+    const onPinchMove = (e) => {
+      if (e.touches.length < 2) { start = null; return; }
+      if (!start) begin(e.touches);           // a second finger that landed late
+      if (!start) return;
+      if (e.cancelable) e.preventDefault();   // the page never zooms instead
+      const g = two(e.touches);
       manualZoomRef.current = true;
-      zoomAtPlot(start.zoom + Math.log2(dist / start.dist) * PINCH_GAIN);
+      zoomAtPlot(start.zoom + Math.log2(g.dist / start.dist) * PINCH_GAIN);
       touched.current = Date.now();
     };
 
-    const onUp = (e) => {
-      pts.delete(e.pointerId);
-      if (pts.size < 2) start = null;
+    const onTouchEnd = (e) => {
+      /* one finger lifted of three: carry on from where the view is */
+      if (e.touches.length >= 2) begin(e.touches);
+      else start = null;
     };
 
     /* the browser's own page zoom, refused for the length of a pinch */
@@ -1448,28 +1621,105 @@ const canStatus = true;
        simply never fires these. */
     const onGesture = (e) => { if (e.cancelable) e.preventDefault(); };
 
-    const cap = { capture: true };
-    document.addEventListener('pointerdown', onDown, cap);
-    document.addEventListener('pointermove', onMove, cap);
-    document.addEventListener('pointerup', onUp, cap);
-    document.addEventListener('pointercancel', onUp, cap);
-    document.addEventListener('touchmove', onTouchMove, { capture: true, passive: false });
-    document.addEventListener('gesturestart', onGesture, { capture: true, passive: false });
-    document.addEventListener('gesturechange', onGesture, { capture: true, passive: false });
+    const live = { capture: true, passive: false };
+    document.addEventListener('touchstart', onTouchStart, live);
+    document.addEventListener('touchmove', onPinchMove, live);
+    document.addEventListener('touchmove', onTouchMove, live);
+    document.addEventListener('touchend', onTouchEnd, live);
+    document.addEventListener('touchcancel', onTouchEnd, live);
+    document.addEventListener('gesturestart', onGesture, live);
+    document.addEventListener('gesturechange', onGesture, live);
 
     return () => {
-      document.removeEventListener('pointerdown', onDown, cap);
-      document.removeEventListener('pointermove', onMove, cap);
-      document.removeEventListener('pointerup', onUp, cap);
-      document.removeEventListener('pointercancel', onUp, cap);
-      document.removeEventListener('touchmove', onTouchMove, { capture: true });
-      document.removeEventListener('gesturestart', onGesture, { capture: true });
-      document.removeEventListener('gesturechange', onGesture, { capture: true });
+      document.removeEventListener('touchstart', onTouchStart, live);
+      document.removeEventListener('touchmove', onPinchMove, live);
+      document.removeEventListener('touchmove', onTouchMove, live);
+      document.removeEventListener('touchend', onTouchEnd, live);
+      document.removeEventListener('touchcancel', onTouchEnd, live);
+      document.removeEventListener('gesturestart', onGesture, live);
+      document.removeEventListener('gesturechange', onGesture, live);
     };
-  }, [selected, mapRef, zoomAtPlot, stopFly, touched, insideMe])
+  }, [selected, mapRef, zoomAtPlot, stopFly, touched, insideMe, viewZoom])
 
   useEffect(() => { selRef.current = selected; }, [selected]);
+
+  /* ---------------------------------------------------------------
+     THE PAGE STAYS AT 100%. THE MAP DOES THE ZOOMING.
+
+     On a phone a two-finger pinch is grabbed by the BROWSER first: it
+     scales the whole page, and the map "stops" at whatever zoom it had
+     while the page itself grows. That is the zoom that stopped part
+     way on mobile. For as long as the map is on screen:
+
+       • the viewport is pinned at scale 1 (maximum-scale=1, which also
+         snaps a page that was already zoomed back to 100%)
+       • touch-action on html/body leaves panning to the browser but
+         takes pinch-zoom and double-tap-zoom away from it, so the
+         fingers' events reach the map (Chrome, Firefox, Samsung, Edge)
+       • multi-finger touchmove is cancelled, non-passive, and Safari's
+         own gesturestart/change/end with it — iOS ignores
+         user-scalable=no and only listens to these
+
+     Everything is put back exactly as it was when the map unmounts, so
+     other pages keep normal browser zoom.
+  --------------------------------------------------------------- */
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const html = document.documentElement;
+    const body = document.body;
+
+    const prev = {
+      html: html.style.touchAction,
+      body: body.style.touchAction,
+      overscroll: body.style.overscrollBehavior,
+    };
+    html.style.touchAction = 'pan-x pan-y';
+    body.style.touchAction = 'pan-x pan-y';
+    body.style.overscrollBehavior = 'none';      // no pull-to-refresh mid-pinch
+
+    let meta = document.querySelector('meta[name="viewport"]');
+    const created = !meta;
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.name = 'viewport';
+      document.head.appendChild(meta);
+    }
+    const prevContent = meta.getAttribute('content');
+    meta.setAttribute(
+      'content',
+      'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover',
+    );
+
+    const noPageZoom = (e) => {
+      if (e.touches && e.touches.length > 1 && e.cancelable) e.preventDefault();
+    };
+    const noSafariZoom = (e) => { if (e.cancelable) e.preventDefault(); };
+    const opt = { capture: true, passive: false };
+    document.addEventListener('touchmove', noPageZoom, opt);
+    document.addEventListener('gesturestart', noSafariZoom, opt);
+    document.addEventListener('gesturechange', noSafariZoom, opt);
+    document.addEventListener('gestureend', noSafariZoom, opt);
+
+    return () => {
+      document.removeEventListener('touchmove', noPageZoom, opt);
+      document.removeEventListener('gesturestart', noSafariZoom, opt);
+      document.removeEventListener('gesturechange', noSafariZoom, opt);
+      document.removeEventListener('gestureend', noSafariZoom, opt);
+      html.style.touchAction = prev.html;
+      body.style.touchAction = prev.body;
+      body.style.overscrollBehavior = prev.overscroll;
+      if (created) meta.remove();
+      else if (prevContent != null) meta.setAttribute('content', prevContent);
+    };
+  }, []);
   useEffect(() => { if (!selected) setSpin(false); }, [selected, setSpin]);
+  useEffect(() => {
+    if (selected) return;
+    clearTimeout(commitRef.current);
+    lensZRef.current = null;
+    frameZRef.current = null;
+    setDigital(1);
+  }, [selected, setDigital]);
 
   /* usePlanCamera starts its own idle orbit after a while. Zeroing the
      camera per frame would fight that animation to a standstill rather
@@ -1706,6 +1956,7 @@ const canStatus = true;
   useEffect(() => {
     if (selected || !map) return;
     if (shownRef.current === null) return;   // nothing was ever up
+    userViewRef.current = false;
     fitPlan();
     if (INTRO_LAPS === Infinity && !reducedMotion()) {
       lapBudgetRef.current = Infinity;
@@ -1735,6 +1986,7 @@ const canStatus = true;
     if (!el) return undefined;
 
     let timer = 0;
+    let lastW = el.clientWidth;
     const settle = () => {
       clearTimeout(timer);
       timer = setTimeout(() => {
@@ -1743,6 +1995,14 @@ const canStatus = true;
            in, and a phone's address bar sliding away counts as a
            resize. */
         if (selRef.current) return;
+        /* Once they have zoomed or panned, keep their view. Only a real
+           change of width (turning the phone, resizing the window)
+           re-fits — not the address bar or keyboard, which change the
+           height alone. */
+        const w = el.clientWidth;
+        const widthChanged = Math.abs(w - lastW) > 40;
+        lastW = w;
+        if (userViewRef.current && !widthChanged) return;
         /* fitPlan hands the heading and tilt back afterwards, so a
            sliding address bar re-frames the layout without flattening
            the view someone is looking at. */
@@ -1995,6 +2255,12 @@ const canStatus = true;
       const pxPerM = Math.hypot(refX.x - ref.x, refX.y - ref.y) / 100;
       if (!(pxPerM > 0)) return;
 
+      /* Past Google's limit the frame is magnified k× on top of this
+         map. The drawing is rendered for what is actually SEEN: k× the
+         pixels per metre, over 1/k of the ground. Same number of pixels
+         as at 100%, so it costs nothing extra — and it is sharp. */
+      const k = digiRef.current || 1;
+
       /* ── WHAT THE VIEWPORT COVERS, MADE HEADING-PROOF ─────────
          A SQUARE about the view centre, wide enough to hold the
          viewport whichever way the camera is pointing.
@@ -2031,12 +2297,22 @@ const canStatus = true;
         r = Math.max(r, Math.hypot(q[0] - cd[0], q[1] - cd[1]));
       });
       r = Math.min(r || cap * 0.5, cap) * 1.35;   // 1.35 = room to pan into
+      if (k > 1.001) {
+        /* magnified about the visible middle, not the map centre: keep
+           the window big enough to reach it, then 1/k of the view */
+        const vEl = viewRef.current;
+        const { ox, oy } = lensOrigin();
+        const hx = ox + (W - (vEl ? vEl.clientWidth : W)) / 2;
+        const hy = oy + (H - (vEl ? vEl.clientHeight : H)) / 2;
+        const off = Math.hypot(hx - W / 2, hy - H / 2) / pxPerM;
+        r = Math.min(r, r / k + off);
+      }
       const nw = {
         x0: clamp(cd[0] - r, bounds.x0 - PAD, bounds.x1 + PAD),
         y0: clamp(cd[1] - r, bounds.y0 - PAD, bounds.y1 + PAD),
         x1: clamp(cd[0] + r, bounds.x0 - PAD, bounds.x1 + PAD),
         y1: clamp(cd[1] + r, bounds.y0 - PAD, bounds.y1 + PAD),
-        s: pxPerM,
+        s: pxPerM * k,
       };
       const cur = winRef.current;
 
@@ -2055,7 +2331,7 @@ const canStatus = true;
          costs nothing while the map is turning. */
       const outside = nw.x0 < cur.x0 - 0.01 || nw.y0 < cur.y0 - 0.01
         || nw.x1 > cur.x1 + 0.01 || nw.y1 > cur.y1 + 0.01;
-      const rescaled = pxPerM / cur.s > 1.6 || pxPerM / cur.s < 0.45;
+      const rescaled = nw.s / cur.s > 1.6 || nw.s / cur.s < 0.45;
       /* Not while the camera is being moved. A flight, a turn, a tilt
          or a lap all ride the transform; the window is settled once,
          afterwards, by the gesture's own last draw. */
@@ -2203,7 +2479,7 @@ const canStatus = true;
     if (overlayRef.current) overlayRef.current.draw();
   }, [
     maps, map, layout, toLL, toDraw, bounds, selected, shown, win,
-    camRef, overlayRef, paintWalls, paintDims,
+    camRef, overlayRef, paintWalls, paintDims, lensOrigin,
   ]);
 
   /* ── Turning the view, plot raised ───────────────────────────────
@@ -2245,7 +2521,7 @@ const canStatus = true;
       const dy = points[1].y - points[0].y;
       pinchStartRef.current = {
         distance: Math.hypot(dx, dy),
-        zoom: mapRef.current?.getZoom?.() || 18,
+        zoom: viewZoom(),
       };
       dragRef.current = null;
       return;
@@ -2267,20 +2543,19 @@ const canStatus = true;
       const points = [...pinchRef.current.values()];
       if (!start || points.length < 2) return;
 
-      const dx = points[1].x - points[0].x;
-      const dy = points[1].y - points[0].y;
-      const distance = Math.max(1, Math.hypot(dx, dy));
-      const zoomDelta = Math.log2(distance / Math.max(1, start.distance));
-      const nextZoom = clamp(
-        start.zoom + zoomDelta * PINCH_GAIN,
-        MAP_MIN_Z,
-        MAP_MAX_Z,
-      );
-
-      /* the plot stays under the fingers, and the frame is theirs from
-         here on — no refit will take this zoom back */
+      /* Touch pinches are zoomed by the document-level pinch handler,
+         which sees both fingers wherever they land. Running the same
+         zoom here as well made two handlers fight over one gesture, so
+         this one only zooms for a non-touch pair (a pen and a finger). */
+      if (e.pointerType !== 'touch') {
+        const dx = points[1].x - points[0].x;
+        const dy = points[1].y - points[0].y;
+        const distance = Math.max(1, Math.hypot(dx, dy));
+        const zoomDelta = Math.log2(distance / Math.max(1, start.distance));
+        zoomAtPlot(clamp(start.zoom + zoomDelta * PINCH_GAIN, MAP_MIN_Z, VIRTUAL_MAX_Z));
+      }
+      /* the frame is theirs from here on — no refit will take it back */
       manualZoomRef.current = true;
-      zoomAtPlot(nextZoom);
       touched.current = Date.now();
       return;
     }
@@ -2424,6 +2699,11 @@ const canStatus = true;
 
       const dist = Math.max(1, Math.hypot(q.x - p.x, q.y - p.y));
       const midY = (p.y + q.y) / 2;
+      /* a pinch (fingers spreading / closing) is zoom only; tilt follows
+         the midpoint only when the fingers slide together without much
+         spreading — otherwise every pinch also leans the camera */
+      const spread = Math.abs(Math.log2(dist / g.dist));
+      if (spread > 0.15) g.midY = midY;
 
       m.moveCamera({
         /* flip this sign if the map turns against the fingers */
@@ -2482,7 +2762,24 @@ const canStatus = true;
   }, [selected, mapRef, stopFly, syncNative, beginTurn, endTurn, insideMe]);
 
   /* Any touch of the map hands the auto-spin back to the user. */
-  const noteNativeTouch = () => { nativeTouchRef.current = Date.now(); };
+  const noteNativeTouch = () => {
+    nativeTouchRef.current = Date.now();
+    userViewRef.current = true;
+  };
+
+  /* A wheel or trackpad zoom on the overview is the user's too — and it
+     must stop the opening lean, which otherwise keeps writing its own
+     zoom over theirs for its whole run. */
+  useEffect(() => {
+    const el = viewRef.current;
+    if (!el) return undefined;
+    const onAnyWheel = () => {
+      nativeTouchRef.current = Date.now();
+      userViewRef.current = true;
+    };
+    el.addEventListener('wheel', onAnyWheel, { passive: true, capture: true });
+    return () => el.removeEventListener('wheel', onAnyWheel, { capture: true });
+  }, []);
 
   /* A tap on the orbit surface that never became a drag is meant for
      whatever sits under it. The surface can't be pointerEvents:none —
@@ -2564,25 +2861,44 @@ const canStatus = true;
   const onWheel = useCallback((e) => {
     const m = mapRef.current;
     if (!selected || !m) return;
+    /* only over the map — a panel or the quotation sheet keeps its own
+       scrolling */
+    if (!insideMe(e)) return;
     e.preventDefault();
-    stopFly();
-    wheelRef.current += e.deltaY;
-    if (Math.abs(wheelRef.current) < 12) return;
+    e.stopPropagation();
 
-    const currentZoom = m.getZoom() || 18;
-    const direction = wheelRef.current > 0 ? -1 : 1;
-    const step = Math.min(0.6, Math.max(0.18, Math.abs(wheelRef.current) / 120));
-    const nextZoom = clamp(
-      currentZoom + direction * step,
-      MAP_MIN_Z,
-      MAP_MAX_Z,
-    );
+    /* a flight in progress is the user's now — but keep a glide that is
+       already running, so fast scrolling just moves its target on */
+    cancelAnimationFrame(flyRef.current);
+    flyingRef.current = false;
 
+    /* trackpad pinch arrives as ctrl+wheel with small deltas: give it
+       more travel so it feels one-to-one with the fingers */
+    const dy = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;   // lines → px
+    const gain = e.ctrlKey ? WHEEL_PER_PX * 4 : WHEEL_PER_PX;
+    const base = wheelRafRef.current && wheelTargetRef.current != null
+      ? wheelTargetRef.current
+      : viewZoom();
+    wheelTargetRef.current = clamp(base - dy * gain, MAP_MIN_Z, lensMax());
     manualZoomRef.current = true;
-    zoomAtPlot(nextZoom);
 
-    wheelRef.current = 0;
-  }, [selected, mapRef, stopFly, zoomAtPlot]);
+    if (wheelRafRef.current) return;
+    const step = () => {
+      const target = wheelTargetRef.current;
+      const now = viewZoom();
+      const diff = target - now;
+      if (Math.abs(diff) < 0.004) {
+        zoomAtPlot(target);
+        wheelRafRef.current = 0;
+        wheelTargetRef.current = null;
+        if (overlayRef.current) overlayRef.current.draw();
+        return;
+      }
+      zoomAtPlot(now + diff * WHEEL_EASE);
+      wheelRafRef.current = requestAnimationFrame(step);
+    };
+    wheelRafRef.current = requestAnimationFrame(step);
+  }, [selected, mapRef, zoomAtPlot, viewZoom, overlayRef, lensMax, insideMe]);
 
   /* React registers its root `wheel` listener as PASSIVE (17 and
      later), so e.preventDefault() inside an onWheel prop is ignored and
@@ -2592,12 +2908,60 @@ const canStatus = true;
 
      macOS trackpad pinch arrives here too, as ctrl+wheel, which is also
      the browser's own page-zoom gesture — the same cancel covers it. */
+  /* Bound on the DOCUMENT, capture phase — not on the map element.
+     With a plot raised the orbit surface lies OVER the map and is not
+     inside it, so a wheel or a two-finger TOUCHPAD pinch over the plot
+     never reached a listener on the map: the laptop's fingers did
+     nothing (or zoomed the whole page) while + and − worked. Capture
+     on the document sees it first, wherever it lands over the map. */
   useEffect(() => {
-    const el = viewRef.current;
-    if (!el) return undefined;
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
+    const opt = { capture: true, passive: false };
+    document.addEventListener('wheel', onWheel, opt);
+    return () => document.removeEventListener('wheel', onWheel, opt);
   }, [onWheel]);
+
+  /* Safari on a Mac sends a trackpad pinch as gesturestart / change /
+     end with a running `scale`, not as wheel events. Used only when no
+     finger is on a touchscreen — on iPhone/iPad the same events come
+     alongside real touches, which the touch pinch already handles. */
+  useEffect(() => {
+    if (!selected) return undefined;
+    let start = null;
+    let touching = 0;
+    const onTS = (e) => { touching = e.touches.length; };
+    const onTE = (e) => { touching = e.touches.length; };
+    const onGStart = (e) => {
+      if (touching) return;
+      if (e.cancelable) e.preventDefault();
+      start = viewZoom();
+      stopFly();
+    };
+    const onGChange = (e) => {
+      if (touching || start == null) return;
+      if (e.cancelable) e.preventDefault();
+      manualZoomRef.current = true;
+      zoomAtPlot(start + Math.log2(Math.max(0.05, e.scale || 1)));
+    };
+    const onGEnd = (e) => {
+      if (e.cancelable) e.preventDefault();
+      start = null;
+    };
+    const opt = { capture: true, passive: false };
+    document.addEventListener('touchstart', onTS, opt);
+    document.addEventListener('touchend', onTE, opt);
+    document.addEventListener('touchcancel', onTE, opt);
+    document.addEventListener('gesturestart', onGStart, opt);
+    document.addEventListener('gesturechange', onGChange, opt);
+    document.addEventListener('gestureend', onGEnd, opt);
+    return () => {
+      document.removeEventListener('touchstart', onTS, opt);
+      document.removeEventListener('touchend', onTE, opt);
+      document.removeEventListener('touchcancel', onTE, opt);
+      document.removeEventListener('gesturestart', onGStart, opt);
+      document.removeEventListener('gesturechange', onGChange, opt);
+      document.removeEventListener('gestureend', onGEnd, opt);
+    };
+  }, [selected, viewZoom, stopFly, zoomAtPlot]);
 
   const shownPlot = shown ? layout.byName.get(shown) : null;
 
@@ -2717,6 +3081,12 @@ const canStatus = true;
         className="plan-map-viewport"
         style={{ position: 'absolute', inset: 0, overflow: 'hidden', background: MAP_BG }}
       >
+        {/* magnifier: scaled only past Google's zoom limit, see
+            VIRTUAL_MAX_Z. A plain wrapper otherwise. */}
+        <div
+          ref={zoomRef}
+          style={{ position: 'absolute', inset: 0 }}
+        >
         <div
           ref={hostRef}
           style={{
@@ -2726,6 +3096,7 @@ const canStatus = true;
             cursor: selected ? 'grab' : 'default',
           }}
         />
+        </div>
       </div>
 
       {/* orbit surface: covers the map while a plot is up. The quotation
@@ -2758,68 +3129,6 @@ const canStatus = true;
         onReset={resetHeading}
       />
 
-      {/* Zoom, on screen, while a plot is raised.
-
-          Not decoration and not a fallback for a broken gesture: it is
-          the only zoom that is guaranteed to be reachable. A pinch can
-          be swallowed by whatever the parent floats over the map, a
-          wheel needs a mouse, and neither exists on a demo tablet
-          someone is holding in one hand in front of a customer.
-
-          zIndex 6 puts it over the orbit surface. It sits above
-          whatever the parent reserved at the bottom, so it never hides
-          under the quotation sheet — that is what `reserve` is for. */}
-      {map && (
-        <div
-          style={{
-            position: 'absolute', zIndex: 6,
-            /* clear of the notch, the home indicator and a landscape
-               phone's rounded corner, on top of whatever the parent
-               reserved for its sheet */
-            right: safeArea('right', 12),
-            bottom: safeArea('bottom', (inset.bottom || 0) + 16),
-            display: 'grid', gap: 8, justifyItems: 'center',
-          }}
-        >
-          {[
-            { k: 'in', label: '+', title: 'Zoom in', act: () => nudgeZoom(ZOOM_STEP) },
-            { k: 'out', label: '−', title: 'Zoom out', act: () => nudgeZoom(-ZOOM_STEP) },
-            ...(selected ? [{ k: 'fit', label: '⌂', title: 'Fit plot', act: fitPick }] : []),
-          ].map((b) => (
-            <button
-              key={b.k}
-              type="button"
-              title={b.title}
-              aria-label={b.title}
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={b.act}
-              style={{
-                /* 44 px is the smallest target a finger lands on
-                   reliably — Apple's figure, and Google's 48 dp rounds
-                   to about the same. Do not shrink these on a phone;
-                   the phone is where they matter most. */
-                width: 44, height: 44,
-                /* 16 px or more, or iOS Safari zooms the page when the
-                   control is focused */
-                font: `500 18px/1 ${MONO}`,
-                WebkitTapHighlightColor: 'transparent',
-                WebkitAppearance: 'none',
-                appearance: 'none',
-                color: '#E7E1D5',
-                background: CANVAS,
-                border: `1px solid ${HAIR}`,
-                borderRadius: 12,
-                cursor: 'pointer',
-                display: 'grid',
-                placeItems: 'center',
-                touchAction: 'manipulation',
-              }}
-            >
-              {b.label}
-            </button>
-          ))}
-        </div>
-      )}
 
       {/* Filters. Above the orbit surface (zIndex 5) so it stays usable
           while a plot is raised. The count on the button is the only
