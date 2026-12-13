@@ -1,4 +1,3 @@
-
 import React, {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
 } from 'react';
@@ -202,6 +201,12 @@ const LIFT_BIAS = 0.5;
 const FLY_MIN_Z = 17;
 const FLY_MAX_Z = 24;
 const MAP_MAX_Z = 24;
+
+/* How far anyone may zoom OUT by hand — pinch, wheel, the − button.
+   FLY_MIN_Z above only stops the automatic fit from pulling back too
+   far; it must not cap the user, or the map can't be zoomed out to see
+   the area around the layout. 3 is a whole country in view. */
+const MAP_MIN_Z = 3;
 
 /* The vertical budget is squashed by cos(tilt). Floored so a camera
    tilted right over cannot drive the fit to nothing. */
@@ -1040,7 +1045,7 @@ const canStatus = true;
        bare fit — see CLOSE_BOOST */
     const mpp = Math.max(needW / availW, needH / availH) / boost;
     const fit = clamp(Math.log2(world / mpp), FLY_MIN_Z, FLY_MAX_Z);
-    const z = zForce == null ? fit : clamp(zForce, FLY_MIN_Z, MAP_MAX_Z);
+    const z = zForce == null ? fit : clamp(zForce, MAP_MIN_Z, MAP_MAX_Z);
 
     /* Aim at the middle of what is actually VISIBLE, not the middle of
        the viewport, and sit low by half the reserved lift so the risen
@@ -1117,7 +1122,7 @@ const canStatus = true;
        alongside because the fit above can ask for more than the map was
        constructed with, and the lower of the two silently wins — which
        looks like the close-up refusing to get closer on small plots. */
-    m.setOptions({ isFractionalZoomEnabled: true, maxZoom: MAP_MAX_Z });
+    m.setOptions({ isFractionalZoomEnabled: true, minZoom: MAP_MIN_Z, maxZoom: MAP_MAX_Z });
 
     cancelAnimationFrame(flyRef.current);
     flyingRef.current = true;
@@ -1219,8 +1224,8 @@ const canStatus = true;
     if (!m) return;
     const f = pickFrame(selRef.current, z);
     if (!f) {
-      if (typeof m.moveCamera === 'function') m.moveCamera({ zoom: clamp(z, FLY_MIN_Z, MAP_MAX_Z) });
-      else m.setZoom(clamp(z, FLY_MIN_Z, MAP_MAX_Z));
+      if (typeof m.moveCamera === 'function') m.moveCamera({ zoom: clamp(z, MAP_MIN_Z, MAP_MAX_Z) });
+      else m.setZoom(clamp(z, MAP_MIN_Z, MAP_MAX_Z));
       return;
     }
     if (typeof m.moveCamera === 'function') m.moveCamera({ zoom: f.z, center: f.aim });
@@ -1341,11 +1346,13 @@ const canStatus = true;
      glitch. Goes through zoomAtPlot, so the plot does not drift. */
   const nudgeZoom = useCallback((d) => {
     const m = mapRef.current;
-    if (!m || !selRef.current) return;
+    if (!m) return;
     stopFly();
-    manualZoomRef.current = true;
+    /* with a plot up, a hand-picked zoom is kept through tilts; with
+       none up, zoomAtPlot simply zooms about the map centre */
+    if (selRef.current) manualZoomRef.current = true;
     const z0 = m.getZoom() || 18;
-    const z1 = clamp(z0 + d, FLY_MIN_Z, MAP_MAX_Z);
+    const z1 = clamp(z0 + d, MAP_MIN_Z, MAP_MAX_Z);
     if (Math.abs(z1 - z0) < 0.01) return;
 
     const ms = reducedMotion() ? 1 : ZOOM_STEP_MS;
@@ -1903,8 +1910,12 @@ const canStatus = true;
       fullscreenControl: false,
       rotateControl: false,
       mapTypeControl: false,
-      zoomControlOptions: { position: maps.ControlPosition.RIGHT_BOTTOM },
+      /* Google's own +/− is off: its visibility differs by device (hidden
+         on most phones) and it would sit on top of ours. Ours is always
+         shown, on every device and browser — see the zoom buttons below. */
+      zoomControl: false,
       gestureHandling: 'greedy',
+      minZoom: MAP_MIN_Z,
       maxZoom: MAP_MAX_Z,
       isFractionalZoomEnabled: true,
       backgroundColor: MAP_BG,
@@ -2262,7 +2273,7 @@ const canStatus = true;
       const zoomDelta = Math.log2(distance / Math.max(1, start.distance));
       const nextZoom = clamp(
         start.zoom + zoomDelta * PINCH_GAIN,
-        FLY_MIN_Z,
+        MAP_MIN_Z,
         MAP_MAX_Z,
       );
 
@@ -2418,7 +2429,7 @@ const canStatus = true;
         /* flip this sign if the map turns against the fingers */
         heading: wrapDeg(g.heading - dA),
         tilt: clamp(g.tilt + (g.midY - midY) * NATIVE_TILT_PER_PX, 0, NATIVE_MAX_TILT_DEG),
-        zoom: clamp(g.zoom + Math.log2(dist / g.dist), FLY_MIN_Z, MAP_MAX_Z),
+        zoom: clamp(g.zoom + Math.log2(dist / g.dist), MAP_MIN_Z, MAP_MAX_Z),
       });
       nativeTouchRef.current = Date.now();
     };
@@ -2563,7 +2574,7 @@ const canStatus = true;
     const step = Math.min(0.6, Math.max(0.18, Math.abs(wheelRef.current) / 120));
     const nextZoom = clamp(
       currentZoom + direction * step,
-      FLY_MIN_Z,
+      MAP_MIN_Z,
       MAP_MAX_Z,
     );
 
@@ -2758,7 +2769,7 @@ const canStatus = true;
           zIndex 6 puts it over the orbit surface. It sits above
           whatever the parent reserved at the bottom, so it never hides
           under the quotation sheet — that is what `reserve` is for. */}
-      {selected && (
+      {map && (
         <div
           style={{
             position: 'absolute', zIndex: 6,
@@ -2773,7 +2784,7 @@ const canStatus = true;
           {[
             { k: 'in', label: '+', title: 'Zoom in', act: () => nudgeZoom(ZOOM_STEP) },
             { k: 'out', label: '−', title: 'Zoom out', act: () => nudgeZoom(-ZOOM_STEP) },
-            { k: 'fit', label: '⌂', title: 'Fit plot', act: fitPick },
+            ...(selected ? [{ k: 'fit', label: '⌂', title: 'Fit plot', act: fitPick }] : []),
           ].map((b) => (
             <button
               key={b.k}

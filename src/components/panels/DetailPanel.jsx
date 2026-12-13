@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { SQFT } from '../../lib/units';
+import { plotSqft, plotSqm } from '../../lib/plotArea';
 import { straightSides } from '../../lib/geometry';
 import { STATUS } from '../../theme/status';
 import { MONO, SANS } from '../../theme/tokens';
@@ -38,8 +38,8 @@ const BLANK_OWNER = {
   id: '', name: '', phone: '', email: '', address: '', oldPlot: '',
 };
 
-/* Area exactly as measured — not rounded to a whole number.
-   Shown with 2 decimals, e.g. 1,234.57 */
+/* Area exactly as stored — not rounded to a whole number.
+   Shown with 2 decimals, e.g. 1,145.80 */
 const fmtArea = (v) => (Number.isFinite(v) ? v : 0).toLocaleString('en-IN', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
@@ -161,9 +161,9 @@ export default function DetailPanel({
   const stMeta = STATUS[st];
 
   const doc = plot.doc || {};
-  /* exact values — no Math.round */
-  const sqm = Number(plot.area) || 0;
-  const sqft = sqm * SQFT;
+  /* stored values, same as the admin — calculated only if missing */
+  const sqm = plotSqm(plot);
+  const sqft = plotSqft(plot);
 
   const figures = [
     { label: 'Area', value: fmtArea(sqft), unit: 'sq ft' },
