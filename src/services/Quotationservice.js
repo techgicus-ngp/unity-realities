@@ -138,3 +138,17 @@ export async function fetchPairMaps() {
   }));
   return rows.filter(Boolean);
 }
+
+/**
+ * Mouza / Khasra of a layout, set by the admin in "Layout Details" and
+ * stored once on the map doc (maps/{mapId}). Empty strings when not set.
+ */
+export async function getMapLand(mapId) {
+  if (!mapId) return { mouza: '', khasra: '' };
+  const snap = await getDoc(doc(db, 'maps', mapId));
+  const d = snap.exists() ? snap.data() : {};
+  return {
+    mouza: String(d.mouza || '').trim(),
+    khasra: String(d.khasra || '').trim(),
+  };
+}
