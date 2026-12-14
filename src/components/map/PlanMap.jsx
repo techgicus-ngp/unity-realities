@@ -3197,7 +3197,6 @@
 // }
 
 
-
 import React, {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
 } from 'react';
@@ -3531,10 +3530,21 @@ export default function PlanMap({
   const [pad, setPad] = useState({ x: 0, y: 0 });
   const padRef = useRef(pad);
   const [hover, setHover] = useState(null);
+  /* HOVER NEVER CHANGES AN OPEN PLOT. While a plot is picked, its
+     highlight and its details stay exactly as they are until another
+     plot is CLICKED. Hovering a neighbour does nothing at all, so the
+     panel cannot flick to the wrong plot's info, and the plan is not
+     re-rendered for every plot the mouse crosses. */
   const setHoverSafe = useCallback((v) => {
     if (turningRef.current) return;
+    if (selRef.current && v != null) return;
     setHover((h) => (h === v ? h : v));
   }, []);
+
+  /* a pick clears any hover left over from before it */
+  useEffect(() => {
+    if (selected) setHover(null);
+  }, [selected]);
   const [map, setMap] = useState(null);
   const [shown, setShown] = useState(null);
   const [win, setWin] = useState(() => ({ ...layout.bounds, s: 1 }));
@@ -4873,7 +4883,7 @@ export default function PlanMap({
         status={status}
         showNumbers={numbersOn}
         showStatus={statusOn}
-        hover={hover}
+        hover={selected ? null : hover}
         setHover={setHoverSafe}
         onPick={onPickPlot}
       />
