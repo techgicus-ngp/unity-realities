@@ -1,4 +1,4 @@
-export const SQFT = 10.7639;
+export const SQFT = 10.7639;   // sq ft per 1 m²
 export const D2R = Math.PI / 180;
 
 export const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
