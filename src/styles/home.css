@@ -539,3 +539,22 @@ body {
   left: 96px;          /* clear of the Filters button — match its width */
   z-index: 6;
 }
+/* "Layout plan" button on the map header */
+.mh-sheet {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  border: none;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.95);
+  color: #2A2F36;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+  cursor: pointer;
+}
+
+@media (max-width: 400px) {
+  .mh-sheet { width: 38px; height: 38px; }
+}
