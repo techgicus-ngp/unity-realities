@@ -641,12 +641,12 @@ export default function PlanPage({ share = false }) {
   const ownerEnabled = !share && !!customerMapId;
 
   /* DEBUG (remove later): shows why the owner box is on or off */
-  useEffect(() => {
-    console.log('[owner] pairing', {
-      mapId, share, pairIdx, customerMapId, SANCTIONED_IDS, NOT_SANCTIONED_IDS,
-      plotsCollection: `maps/${mapId}/${PLOTS_SUB}`,
-    });
-  }, [mapId, share, pairIdx, customerMapId]);
+  // useEffect(() => {
+  //   console.log('[owner] pairing', {
+  //     mapId, share, pairIdx, customerMapId, SANCTIONED_IDS, NOT_SANCTIONED_IDS,
+  //     plotsCollection: `maps/${mapId}/${PLOTS_SUB}`,
+  //   });
+  // }, [mapId, share, pairIdx, customerMapId]);
 
   /* owner pick-list: people from the paired not-sanctioned map */
   useEffect(() => {
