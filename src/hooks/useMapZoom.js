@@ -38,6 +38,13 @@ export const DOUBLE_TAP_PX = 24;
 
 const easeOut = (t) => 1 - (1 - t) ** 3;
 
+const OVERLAY_SEL = '.qm-overlay, .al-portal, [aria-modal="true"], [role="dialog"]';
+const isOverlayTarget = (target) => (
+  typeof Element !== 'undefined'
+  && target instanceof Element
+  && Boolean(target.closest(OVERLAY_SEL))
+);
+
 const reducedMotion = () => {
   if (typeof window === 'undefined' || !window.matchMedia) return false;
   try {
@@ -109,8 +116,9 @@ export function useMapZoom({
     if (cbRef.current.onUserZoom) cbRef.current.onUserZoom();
   }, []);
 
-  /* is the pointer over the map? */
+  /* is the pointer over the map (and not over a modal / dialog panel)? */
   const insideMe = useCallback((e) => {
+    if (isOverlayTarget(e?.target)) return false;
     const r = viewRef.current && viewRef.current.getBoundingClientRect();
     return !!r && e.clientX >= r.left && e.clientX <= r.right
       && e.clientY >= r.top && e.clientY <= r.bottom;
@@ -288,6 +296,10 @@ export function useMapZoom({
     };
     const begin = (t) => {
       const g = two(t);
+      if (isOverlayTarget(t[0]?.target) || isOverlayTarget(t[1]?.target)) {
+        start = null;
+        return;
+      }
       if (!insideMe({ clientX: g.mx, clientY: g.my })) { start = null; return; }
       start = { dist: g.dist, zoom: viewZoom() };
       stopFly();
@@ -310,7 +322,9 @@ export function useMapZoom({
       if (e.touches.length >= 2) begin(e.touches);
       else start = null;
     };
-    const onGesture = (e) => { if (e.cancelable) e.preventDefault(); };
+    const onGesture = (e) => {
+      if (!isOverlayTarget(e.target) && e.cancelable) e.preventDefault();
+    };
 
     const live = { capture: true, passive: false };
     document.addEventListener('touchstart', onTouchStart, live);
@@ -432,7 +446,7 @@ export function useMapZoom({
     const onTS = (e) => { touching = e.touches.length; };
     const onTE = (e) => { touching = e.touches.length; };
     const onGStart = (e) => {
-      if (touching) return;
+      if (touching || isOverlayTarget(e.target)) return;
       if (e.cancelable) e.preventDefault();
       start = viewZoom();
       stopFly();
@@ -445,6 +459,7 @@ export function useMapZoom({
       userZoomed();
     };
     const onGEnd = (e) => {
+      if (start == null) return;
       if (e.cancelable) e.preventDefault();
       start = null;
     };

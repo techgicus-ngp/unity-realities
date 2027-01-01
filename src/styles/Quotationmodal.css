@@ -23,6 +23,7 @@
   padding: 20px;
   max-height: 90vh;
   overflow-y: auto;
+  overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   box-sizing: border-box;
 }
